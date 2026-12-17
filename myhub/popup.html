@@ -40,6 +40,13 @@
     .note a { color: #2563eb; }
     .update { background: #fff7e6; border-left: 3px solid #f59e0b; border-radius: 6px; padding: 8px 12px; font-size: 12px; line-height: 1.5; margin-bottom: 10px; }
     .update a { color: #2563eb; }
+    .tasks-head { font-size: 11px; color: #666; margin: 8px 0 4px; }
+    .tasks { max-height: 130px; overflow-y: auto; border: 1px solid #e5e7eb; border-radius: 6px; padding: 6px 8px; }
+    .task-row { display: flex; align-items: center; gap: 8px; font-size: 12px; margin-bottom: 4px; cursor: pointer; }
+    .pause { background: #fff7e6; border-left: 3px solid #f59e0b; border-radius: 6px; padding: 8px 12px; font-size: 12px; line-height: 1.5; margin-bottom: 8px; }
+    .pause-btns { display: flex; gap: 8px; margin-top: 8px; }
+    .pause-btns button { flex: 1; padding: 6px; border-radius: 6px; border: 1px solid #2e2e5e; background: #fff; color: #2e2e5e; font-weight: 600; cursor: pointer; }
+    .pause-btns button#resumeBtn { background: #2e2e5e; color: #fff; }
   </style>
 </head>
 <body>
@@ -57,9 +64,15 @@
         <input type="checkbox" id="dryRun">
         <label for="dryRun">Dry run (click through but don't Submit)</label>
       </div>
+      <div id="taskPanel" style="display:none;">
+        <div class="tasks-head">Run on (untick to leave a task alone)</div>
+        <div id="tasks" class="tasks"></div>
+      </div>
     </div>
 
     <div id="progress" class="progress"></div>
+    <div id="pauseBox" class="pause" style="display:none;"><div id="pauseText"></div>
+      <div class="pause-btns"><button id="resumeBtn">Resume</button><button id="skipBtn">Skip task</button></div></div>
     <div id="statusBox" class="status-box" style="display:none;">
       <div id="logs"></div>
     </div>

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "MyHub Auto-Complete",
-  "version": "2.6",
+  "version": "2.7",
   "description": "Automates routine MyHub renewal and confirmation tasks",
   "permissions": [
     "activeTab",

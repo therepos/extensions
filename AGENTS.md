@@ -47,6 +47,9 @@ user's login; after a MyHub UI change run once with Dry run and read the log.
 
 Keep `myhub/content.js` logic in step with `myhub.user.js`; both carry the same CONFIG (answers and the
 intake questions allowed a Yes).
+Both let the user untick tasks (remembered as `excluded`) and pause when MyHub refuses a Continue with a
+message: the user fixes it and clicks Continue on the page, or presses Resume or Skip task. The mock's
+Team Zeta (unticked) and Team Epsilon (one owner) cover these.
 
 ## Reference
 
