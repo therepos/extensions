@@ -17,11 +17,14 @@ li[role=option] { padding: 2px 4px; cursor: pointer; } label { display: block; }
     ['All Locations - Asia East', 'Singapore', 'Malaysia'], ['Assurance', 'Consulting', 'Tax'], ['Business Consulting', 'Risk Consulting', 'Technology Consulting']];
   const levels = () => (wiz && wiz.task.badRegion ? LEVELS.map((l, i) => (i === 1 ? ['Europe West', 'Nordics'] : l)) : LEVELS);
   const ALL = [
+    { id: 7, name: 'Team Zeta', type: 'Renew Microsoft 365 Group', intake: true, secondary: true },   // someone else's: the tests untick it
     { id: 1, name: 'Team Alpha 2024', type: 'Renew Microsoft Team', intake: true, secondary: true },
     { id: 2, name: 'Team Beta: Interim Testing', type: 'Renew Microsoft Team', intake: true, secondary: false },
     { id: 3, name: 'Team Gamma 2024', type: 'Renew Microsoft Team', intake: false },
     { id: 4, name: 'Mystery Team', type: 'Confirm Details', intake: 'unknown' },
     { id: 5, name: 'Team Delta', type: 'Renew Microsoft Team', intake: true, secondary: true, badRegion: true },
+    // One owner only: Continue on Membership is refused with a message until another owner is assigned.
+    { id: 6, name: 'Team Epsilon', type: 'Renew Microsoft Team', intake: true, secondary: true, oneOwner: true },
   ];
   const tasks = fast ? ALL.filter((t) => t.id === 3) : ALL.slice();
   const M = window.__mock = { tasks, submissions: [], events: [], visited: [] };
@@ -103,7 +106,8 @@ li[role=option] { padding: 2px 4px; cursor: pointer; } label { display: block; }
       + (t.secondary ? '<p>Secondary Workspace Owner: Bob <button>Change Workspace Owners</button></p>' : '<p>Add the Secondary Workspace Owner to proceed</p>') + foot();
     if (page === 'members') return '<h2>Membership renewal</h2>' + guide + '<p>Important note: The membership of Loop workspaces created from this team\'s channel is dynamically synchronized with the team\'s membership.</p>'
       + '<p>The Membership listed here has been granted via the M365 Group. You must review all Internal and External users. Users with Owner permission should be the Workspace Owners and their designated admins.</p>'
-      + '<input placeholder="Search..."> <button>Add</button> <button>Reset all</button><p id="load">Loading members (0 of 60)</p><p>Important note: There must be at least 2 active owners in this group.</p>' + foot();
+      + '<input placeholder="Search..."> <button>Add</button> <button>Reset all</button><p id="load">Loading members (0 of 60)</p><p>Important note: There must be at least 2 active owners in this group.</p>'
+      + (t.oneOwner ? '<p>Dan Lim (Member) <button id="mkowner">Make owner</button></p><p id="ownerr" style="color:red"></p>' : '') + foot();
     if (page === 'spusers') return '<h2>SharePoint permissions (users with direct access)</h2>' + guide + SP_TEXT
       + '<table><tr><th>Name</th><th>Site permissions</th></tr><tr><td>Carol Ng</td><td>No permissions</td></tr></table><p>Site collection administrators and default Members groups cannot be removed from site collections.</p>' + foot();
     if (page === 'spgroups') return '<h2>SharePoint permissions (groups)</h2>' + guide + SP_TEXT
@@ -135,7 +139,13 @@ li[role=option] { padding: 2px 4px; cursor: pointer; } label { display: block; }
           k += 15; l.textContent = k >= 60 ? '60 members loaded' : 'Loading members (' + k + ' of 60)';
           if (k >= 60) { clearInterval(tick); c.disabled = false; c.removeAttribute('aria-disabled'); }
         }, 900);
-        c.onclick = () => renderPage(next);
+        // With a single owner every Continue is refused with the same message until an owner is added.
+        c.onclick = () => {
+          if (wiz.task.oneOwner && !wiz.fixed) { M.events.push('owner-error'); document.getElementById('ownerr').textContent = 'This group needs at least 2 owners. Assign another owner to proceed.'; return; }
+          renderPage(next);
+        };
+        const mk = document.getElementById('mkowner');
+        if (mk) mk.onclick = () => { wiz.fixed = true; document.getElementById('ownerr').textContent = ''; };
       } else if (page === 'spgroups') {
         // Continue is enabled but the first two clicks are ignored while a check runs; the text toggles each time.
         let ignored = 0;
@@ -170,7 +180,7 @@ li[role=option] { padding: 2px 4px; cursor: pointer; } label { display: block; }
   function submitBC() {
     const bc = wiz.bc;
     bc.purpose = (document.querySelector('input[name=purpose]:checked') || {}).value || '';
-    bc.contentTypes = [...document.querySelectorAll('input[type=checkbox]:checked')].map((c) => c.value);
+    bc.contentTypes = [...app.querySelectorAll('input[type=checkbox]:checked')].map((c) => c.value);
     bc.classification = (document.querySelector('input[name=classification]:checked') || {}).value || '';
     if (bc.dropdowns.filter(Boolean).length < levels().length || !bc.purpose || !bc.contentTypes.length || !bc.classification) {
       document.getElementById('err').textContent = 'Please complete all fields'; M.events.push('submit-rejected'); return;

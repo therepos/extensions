@@ -1,4 +1,4 @@
-// MyHub Auto-Complete, content script v2.6
+// MyHub Auto-Complete, content script v2.7
 // Runs on MyHub pages and talks to the popup through chrome.storage.
 // Guarded so the popup can inject it again into a tab that was open before the extension loaded.
 // Answers and the intake questions it may answer Yes to are in CONFIG below.
@@ -64,7 +64,7 @@
   const buttons = () => [...document.querySelectorAll('button')].filter(visible);
   const findButton = (text) => { const all = buttons(); return all.find((b) => cleanText(b.innerText) === text) || all.find((b) => b.innerText.includes(text)) || null; };
   const isDisabled = (b) => !b || b.disabled || b.getAttribute('aria-disabled') === 'true' || b.classList.contains('is-disabled');
-  const TASK_MS = 8 * 60000, DISABLED_MS = 90000, SAME_MS = 90000;
+  const TASK_MS = 8 * 60000, DISABLED_MS = 90000, SAME_MS = 90000, PAUSE_MS = 15 * 60000;
   const pageHas = (text) => document.body.innerText.includes(text);
   // The wizard's left column names every step on every page, so page checks ignore that step list:
   // pageText() returns the body text and the text of the smallest element that lists all six steps.
@@ -120,6 +120,22 @@
     }
     return { name: 'Unknown', type: '' };
   }
+
+  // Lines of text on the page, and the ones inside an alert, message bar or dialog.
+  const pageLines = () => (document.body.innerText || '').split('\n').map(cleanText).filter(Boolean);
+  const boxedLines = () => [...document.querySelectorAll('[role="alert"], [role="alertdialog"], [role="dialog"], .ms-MessageBar, [class*="error" i]')]
+    .filter((e) => visible(e)).flatMap((e) => (e.innerText || '').split('\n').map(cleanText)).filter(Boolean);
+  const BLOCK_RE = /at least|must|required|cannot|can't|unable|error|invalid|not allowed|failed|needs? |please (add|select|assign|enter|provide|specify|choose)/i;
+  // What MyHub answered to a Continue that did not move on: lines that were not on the page before the click
+  // (base) and read like a refusal, or sit in an alert or dialog. Notes the page always shows are in base.
+  function blocker(base) {
+    const fresh = pageLines().filter((l) => !base.has(l));
+    if (!fresh.length) return [];
+    const boxed = new Set(boxedLines());
+    return [...new Set(fresh.filter((l) => BLOCK_RE.test(l) || boxed.has(l)))];
+  }
+  const taskKey = (t) => t.name + '|' + t.type;
+  const listTasks = () => { const seen = new Set(); return startButtons().map(taskInfo).filter((t) => !seen.has(taskKey(t)) && seen.add(taskKey(t))); };
 
   const secondaryOwnerOk = () =>
     !pageHas('Add the Secondary Workspace Owner to proceed') && !pageHas('Add Secondary Workspace Owner');
@@ -238,6 +254,31 @@
   }
   const wizardButton = () => (findButton('Submit') ? 'submit' : findButton('Continue') ? 'continue' : null);
 
+  // MyHub refused a Continue with a message. Wait for the user, who fixes it and clicks Continue on the page
+  // ('moved'), or presses Resume ('retry') or Skip task ('skip') in the popup. Also 'left', 'timeout', 'stopped'.
+  async function waitForUser(label, said) {
+    const text = said.join(' ').slice(0, 200);
+    log('  ' + label + ': MyHub says "' + text + '". Paused: fix it in the MyHub tab and click Continue there, or press Resume or Skip task.', 'warn');
+    await queue;
+    await set({ paused: { step: label, msg: text }, resume: '' });
+    const t0 = Date.now();
+    let gone = 0;
+    try {
+      for (;;) {
+        const d = await get(['running', 'resume']);
+        if (!alive() || !d.running) return 'stopped';
+        if (d.resume) { await set({ resume: '' }); if (d.resume !== 'skip') log('  Resume pressed, trying Continue again.', 'info'); return d.resume === 'skip' ? 'skip' : 'retry'; }
+        const wb = wizardButton();
+        gone = wb ? 0 : gone + 1;
+        if (gone > 5) return 'left';
+        if (wb === 'submit' || (wb && stepLabel(0) !== label)) { log('  The page moved on, continuing.', 'ok'); return 'moved'; }
+        if (Date.now() - t0 > PAUSE_MS) return 'timeout';
+        await phase('Waiting for you on ' + label);
+        await sleep(1000);
+      }
+    } finally { await set({ paused: null }); }
+  }
+
   // true = completed, false = skipped, null = stopped
   async function processTask(name, dryRun) {
     log('Processing: ' + name, 'info');
@@ -260,8 +301,8 @@
     if (!yes) { log('  No intake question found, skipping. ' + where(), 'warn'); return false; }
 
     // Steps are bounded by time, not by count: a page may need several Continue clicks while it loads.
-    const t0 = Date.now();
-    let label = '', clicks = 0, sameSince = 0, steps = 0;
+    let t0 = Date.now();
+    let label = '', clicks = 0, sameSince = 0, steps = 0, base = new Set(), holdBase = false;
     for (;;) {
       if (Date.now() - t0 > TASK_MS) { log('  Task is taking more than ' + Math.round(TASK_MS / 60000) + ' minutes, giving up. ' + where(), 'fail'); clickButton('Cancel'); return false; }
       const got = await waitFor(wizardButton, 15000, 'Waiting for wizard step ' + (steps + 1));
@@ -311,11 +352,28 @@
       if (steps > 40) { log('  More than 40 wizard steps, giving up. ' + where(), 'fail'); clickButton('Cancel'); return false; }
 
       const before = snapshot();
+      if (!holdBase) base = new Set(pageLines());   // after Resume the message is still up: keep the older base
+      holdBase = false;
       clickButton('Continue');
       logStep(label, clicks);
       const moved = await waitFor(() => (snapshot() !== before ? 'changed' : null), 8000, 'Waiting for the next step');
       if (moved === 'stopped') return null;
       await sleep(moved ? 500 : 1500);
+
+      // Same page and a new message: MyHub refused the Continue. Hand over to the user instead of clicking again.
+      const said = wizardButton() === 'continue' && stepLabel(steps) === label ? blocker(base) : [];
+      if (said.length) {
+        const p0 = Date.now();
+        const r = await waitForUser(label, said);
+        if (r === 'stopped') return null;
+        if (r === 'left') { log('  The task was closed, skipping it.', 'warn'); return false; }
+        if (r === 'skip' || r === 'timeout') {
+          log(r === 'skip' ? '  Skip task pressed.' : '  No answer for ' + Math.round(PAUSE_MS / 60000) + ' minutes, skipping the task.', 'warn');
+          clickButton('Cancel');
+          return false;
+        }
+        t0 += Date.now() - p0; sameSince = Date.now(); clicks = 0; holdBase = r === 'retry';
+      }
     }
   }
 
@@ -331,6 +389,7 @@
     let completed = 0, skipped = 0, total = 0, failed = '';
     const skippedNames = [];
     const attempted = new Set();
+    const excluded = new Set((await get(['excluded'])).excluded || []);   // tasks unticked in the popup
 
     try {
       log('=== MyHub Auto-Complete ===' + (dryRun ? ' (DRY RUN)' : ''), 'info');
@@ -340,10 +399,13 @@
       if (first === 'stopped') { log('Stopped by user.', 'warn'); return; }
       if (!first) { log('No "Start task" button after 30s. ' + where(), 'warn'); return; }
 
-      total = startButtons().length;
-      const names = startButtons().slice(0, 3).map((b) => taskInfo(b).name).join(', ');
-      log('Found ' + total + ' task(s): ' + names + (total > 3 ? ', ...' : ''), 'info');
+      const mine = listTasks().filter((t) => !excluded.has(taskKey(t)));
+      const left = listTasks().filter((t) => excluded.has(taskKey(t)));
+      total = mine.length;
+      log('Found ' + total + ' task(s) to run: ' + mine.slice(0, 3).map((t) => t.name).join(', ') + (total > 3 ? ', ...' : ''), 'info');
+      if (left.length) log('Leaving out ' + left.length + ' unticked: ' + left.map((t) => t.name).join(', '), 'info');
       await set({ completed: 0, skipped: 0, skippedNames: [], total });
+      if (!total) { log('No ticked task on the list.', 'warn'); return; }
 
       let n = 0;
       while (await isRunning()) {
@@ -355,10 +417,10 @@
         let target = null, info = null;
         for (const b of startButtons()) {
           const t = taskInfo(b);
-          const key = t.name + '|' + t.type;
-          if (!attempted.has(key)) { attempted.add(key); target = b; info = t; break; }
+          const key = taskKey(t);
+          if (!excluded.has(key) && !attempted.has(key)) { attempted.add(key); target = b; info = t; break; }
         }
-        if (!target) { log('All visible tasks have been attempted.', 'info'); break; }
+        if (!target) { log('All ticked tasks have been attempted.', 'info'); break; }
 
         n++;
         log('--- Task ' + n + ' of ' + total + ': ' + info.name + ' (' + info.type + ') ---', 'info');
@@ -389,7 +451,7 @@
     } finally {
       clearInterval(hb);
       await queue;
-      await set({ status: failed ? 'error' : 'done', error: failed, running: false, completed, skipped, skippedNames, total, phase: 'Finished', heartbeat: Date.now() });
+      await set({ status: failed ? 'error' : 'done', error: failed, running: false, paused: null, resume: '', completed, skipped, skippedNames, total, phase: 'Finished', heartbeat: Date.now() });
       loopActive = false;
     }
   }
@@ -398,6 +460,7 @@
 
   chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     if (msg && msg.type === 'ping') reply({ alive: true, running: loopActive, phase: lastPhase });
+    if (msg && msg.type === 'tasks') reply({ tasks: listTasks() });
   });
 
   chrome.storage.onChanged.addListener((changes, area) => {

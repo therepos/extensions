@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MyHub Auto-Complete
 // @namespace    https://github.com/therepos/extensions
-// @version      3.3.1
+// @version      3.4.0
 // @description  Walk every MyHub renewal and confirmation task: answer Yes, Continue through the wizard, fill Business Context, Submit.
 // @author       therepos
 // @match        https://myhub.avepointonlineservices.com/*
@@ -19,7 +19,10 @@
  * Use
  *   1. Open MyHub. Click MH (bottom-right).
  *   2. Tick Dry run to click through without submitting. Untick to submit for real.
- *   3. Start. Stop ends after the current step. Keep the tab open and in the foreground.
+ *   3. Untick the tasks to leave alone (for example a team you do not own). The choice is remembered.
+ *   4. Start. Stop ends after the current step. Keep the tab open and in the foreground.
+ *   5. When MyHub refuses a Continue with a message (such as "at least 2 owners"), the run pauses.
+ *      Fix it on the page and click Continue there, or press Resume or Skip task in the panel.
  *
  * Notes
  *   Business Context answers and the intake questions it may answer Yes to are in CONFIG below.
@@ -90,7 +93,7 @@
   const buttons = () => [...document.querySelectorAll('button')].filter((b) => visible(b) && !inPanel(b));
   const findButton = (text) => { const all = buttons(); return all.find((b) => cleanText(b.innerText) === text) || all.find((b) => b.innerText.includes(text)) || null; };
   const isDisabled = (b) => !b || b.disabled || b.getAttribute('aria-disabled') === 'true' || b.classList.contains('is-disabled');
-  const TASK_MS = 8 * 60000, DISABLED_MS = 90000, SAME_MS = 90000;
+  const TASK_MS = 8 * 60000, DISABLED_MS = 90000, SAME_MS = 90000, PAUSE_MS = 15 * 60000;
   const pageHas = (text) => document.body.innerText.includes(text);   // panel lives outside body
   // The wizard's left column names every step on every page, so page checks ignore that step list:
   // pageText() returns the body text and the text of the smallest element that lists all six steps.
@@ -152,6 +155,22 @@
     }
     return { name: 'Unknown', type: '' };
   }
+
+  // Lines of text on the page, and the ones inside an alert, message bar or dialog.
+  const pageLines = () => (document.body.innerText || '').split('\n').map(cleanText).filter(Boolean);
+  const boxedLines = () => [...document.querySelectorAll('[role="alert"], [role="alertdialog"], [role="dialog"], .ms-MessageBar, [class*="error" i]')]
+    .filter((e) => visible(e) && !inPanel(e)).flatMap((e) => (e.innerText || '').split('\n').map(cleanText)).filter(Boolean);
+  const BLOCK_RE = /at least|must|required|cannot|can't|unable|error|invalid|not allowed|failed|needs? |please (add|select|assign|enter|provide|specify|choose)/i;
+  // What MyHub answered to a Continue that did not move on: lines that were not on the page before the click
+  // (base) and read like a refusal, or sit in an alert or dialog. Notes the page always shows are in base.
+  function blocker(base) {
+    const fresh = pageLines().filter((l) => !base.has(l));
+    if (!fresh.length) return [];
+    const boxed = new Set(boxedLines());
+    return [...new Set(fresh.filter((l) => BLOCK_RE.test(l) || boxed.has(l)))];
+  }
+  const taskKey = (t) => t.name + '|' + t.type;
+  const listTasks = () => { const seen = new Set(); return startButtons().map(taskInfo).filter((t) => !seen.has(taskKey(t)) && seen.add(taskKey(t))); };
 
   const secondaryOwnerOk = () =>
     !pageHas('Add the Secondary Workspace Owner to proceed') && !pageHas('Add Secondary Workspace Owner');
@@ -271,6 +290,30 @@
   }
   const wizardButton = () => (findButton('Submit') ? 'submit' : findButton('Continue') ? 'continue' : null);
 
+  // MyHub refused a Continue with a message. Wait for the user, who fixes it and clicks Continue on the page
+  // ('moved'), or presses Resume ('retry') or Skip task ('skip') in the panel. Also 'left', 'timeout', 'stopped'.
+  async function waitForUser(label, said) {
+    const text = said.join(' ').slice(0, 200);
+    log('  ' + label + ': MyHub says "' + text + '". Paused: fix it on the page and click Continue there, or press Resume or Skip task.', 'warn');
+    setStatus({ paused: { step: label, msg: text }, resume: '' });
+    const t0 = Date.now();
+    let gone = 0;
+    try {
+      for (;;) {
+        const d = load();
+        if (!d.running) return 'stopped';
+        if (d.resume) { save({ resume: '' }); if (d.resume !== 'skip') log('  Resume pressed, trying Continue again.', 'info'); return d.resume === 'skip' ? 'skip' : 'retry'; }
+        const wb = wizardButton();
+        gone = wb ? 0 : gone + 1;
+        if (gone > 5) return 'left';
+        if (wb === 'submit' || (wb && stepLabel(0) !== label)) { log('  The page moved on, continuing.', 'ok'); return 'moved'; }
+        if (Date.now() - t0 > PAUSE_MS) return 'timeout';
+        phase('Waiting for you on ' + label);
+        await sleep(1000);
+      }
+    } finally { setStatus({ paused: null }); }
+  }
+
   /* returns true = completed, false = skipped, null = stopped */
   async function processTask(name, dryRun) {
     log('Processing: ' + name, 'info');
@@ -293,8 +336,8 @@
     if (!yes) { log('  No intake question found, skipping. ' + where(), 'warn'); return false; }
 
     // Steps are bounded by time, not by count: a page may need several Continue clicks while it loads.
-    const t0 = Date.now();
-    let label = '', clicks = 0, sameSince = 0, steps = 0;
+    let t0 = Date.now();
+    let label = '', clicks = 0, sameSince = 0, steps = 0, base = new Set(), holdBase = false;
     for (;;) {
       if (Date.now() - t0 > TASK_MS) { log('  Task is taking more than ' + Math.round(TASK_MS / 60000) + ' minutes, giving up. ' + where(), 'fail'); clickButton('Cancel'); return false; }
       const got = await waitFor(wizardButton, 15000, 'Waiting for wizard step ' + (steps + 1));
@@ -344,11 +387,28 @@
       if (steps > 40) { log('  More than 40 wizard steps, giving up. ' + where(), 'fail'); clickButton('Cancel'); return false; }
 
       const before = snapshot();
+      if (!holdBase) base = new Set(pageLines());   // after Resume the message is still up: keep the older base
+      holdBase = false;
       clickButton('Continue');
       logStep(label, clicks);
       const moved = await waitFor(() => (snapshot() !== before ? 'changed' : null), 8000, 'Waiting for the next step');
       if (moved === 'stopped') return null;
       await sleep(moved ? 500 : 1500);
+
+      // Same page and a new message: MyHub refused the Continue. Hand over to the user instead of clicking again.
+      const said = wizardButton() === 'continue' && stepLabel(steps) === label ? blocker(base) : [];
+      if (said.length) {
+        const p0 = Date.now();
+        const r = await waitForUser(label, said);
+        if (r === 'stopped') return null;
+        if (r === 'left') { log('  The task was closed, skipping it.', 'warn'); return false; }
+        if (r === 'skip' || r === 'timeout') {
+          log(r === 'skip' ? '  Skip task pressed.' : '  No answer for ' + Math.round(PAUSE_MS / 60000) + ' minutes, skipping the task.', 'warn');
+          clickButton('Cancel');
+          return false;
+        }
+        t0 += Date.now() - p0; sameSince = Date.now(); clicks = 0; holdBase = r === 'retry';
+      }
     }
   }
 
@@ -363,6 +423,7 @@
     let completed = 0, skipped = 0, total = 0;
     const skippedNames = [];
     const attempted = new Set();
+    const excluded = new Set(load().excluded || []);   // tasks unticked in the panel
 
     try {
       log('=== MyHub Auto-Complete ===' + (dryRun ? ' (DRY RUN)' : ''), 'info');
@@ -372,10 +433,13 @@
       if (first === 'stopped') { log('Stopped by user.', 'warn'); return; }
       if (!first) { log('No "Start task" button after 30s. ' + where(), 'warn'); return; }
 
-      total = startButtons().length;
-      const names = startButtons().slice(0, 3).map((b) => taskInfo(b).name).join(', ');
-      log('Found ' + total + ' task(s): ' + names + (total > 3 ? ', ...' : ''), 'info');
+      const mine = listTasks().filter((t) => !excluded.has(taskKey(t)));
+      const left = listTasks().filter((t) => excluded.has(taskKey(t)));
+      total = mine.length;
+      log('Found ' + total + ' task(s) to run: ' + mine.slice(0, 3).map((t) => t.name).join(', ') + (total > 3 ? ', ...' : ''), 'info');
+      if (left.length) log('Leaving out ' + left.length + ' unticked: ' + left.map((t) => t.name).join(', '), 'info');
       setStatus({ status: 'running', completed: 0, skipped: 0, skippedNames: [], total });
+      if (!total) { log('No ticked task on the list.', 'warn'); return; }
 
       let n = 0;
       while (running()) {
@@ -387,10 +451,10 @@
         let target = null, info = null;
         for (const b of startButtons()) {
           const t = taskInfo(b);
-          const key = t.name + '|' + t.type;
-          if (!attempted.has(key)) { attempted.add(key); target = b; info = t; break; }
+          const key = taskKey(t);
+          if (!excluded.has(key) && !attempted.has(key)) { attempted.add(key); target = b; info = t; break; }
         }
-        if (!target) { log('All visible tasks have been attempted.', 'info'); break; }
+        if (!target) { log('All ticked tasks have been attempted.', 'info'); break; }
 
         n++;
         log('--- Task ' + n + ' of ' + total + ': ' + info.name + ' (' + info.type + ') ---', 'info');
@@ -418,18 +482,18 @@
     } catch (e) {
       log('Stopped with an error: ' + (e && e.message || e), 'fail');
     } finally {
-      setStatus({ status: 'done', running: false, completed, skipped, skippedNames, total, phase: 'Finished' });
+      setStatus({ status: 'done', running: false, paused: null, resume: '', completed, skipped, skippedNames, total, phase: 'Finished' });
       loopActive = false;
     }
   }
 
   function start(dryRun) {
-    save({ running: true, dryRun, status: 'running', logs: [], completed: 0, skipped: 0, skippedNames: [], total: 0, phase: 'Starting' });
+    save({ running: true, dryRun, status: 'running', paused: null, resume: '', logs: [], completed: 0, skipped: 0, skippedNames: [], total: 0, phase: 'Starting' });
     run();
   }
   const stop = () => { save({ running: false }); };
 
-  window.MH = { CONFIG, start, stop, state: load, run, processTask, fillBusinessContext };
+  window.MH = { CONFIG, start, stop, state: load, run, processTask, fillBusinessContext, listTasks, blocker };
 
   /* ================= in-page panel ================= */
 
@@ -455,6 +519,9 @@
   border: 1px solid #e8eaed; border-radius: 6px; padding: 6px 8px; white-space: pre-wrap; }
 #mh-panel .log .ok { color: #188038; } #mh-panel .log .warn { color: #b06000; } #mh-panel .log .fail { color: #d93025; }
 #mh-panel .sum { margin-top: 8px; font-size: 12px; color: #5f6368; }
+#mh-panel .tasks { max-height: 120px; overflow: auto; border: 1px solid #e8eaed; border-radius: 6px; padding: 6px 8px; margin: 8px 0; }
+#mh-panel .tasks .head { font-size: 11px; color: #5f6368; margin-bottom: 4px; }
+#mh-panel .pause { margin-top: 8px; padding: 8px; border-radius: 6px; background: #fff7e6; border: 1px solid #f5c26b; font-size: 12px; }
 #mh-panel [hidden] { display: none !important; }
 `;
 
@@ -478,16 +545,40 @@
     const logBox = el('div', { class: 'log' });
     const sum = el('div', { class: 'sum' });
     const dryRow = el('div', { class: 'row' }); dryRow.append(dryLabel);
+    const tasksBox = el('div', { class: 'tasks', hidden: '' });
+    const pauseText = el('div');
+    const resumeBtn = el('button', { type: 'button', class: 'primary' }, 'Resume');
+    const skipBtn = el('button', { type: 'button' }, 'Skip task');
+    const pauseRow = el('div', { class: 'row' }); pauseRow.append(resumeBtn, skipBtn);
+    const pauseBox = el('div', { class: 'pause', hidden: '' }); pauseBox.append(pauseText, pauseRow);
     const row = el('div', { class: 'row' }); row.append(startBtn, stopBtn);
-    panel.append(el('h1', {}, 'MyHub Auto-Complete'), el('div', { class: 'sub' }, 'Renewal and confirmation tasks · userscript v3.3.1'),
-      dryRow, row, phaseBox, logBox, sum);
+    panel.append(el('h1', {}, 'MyHub Auto-Complete'), el('div', { class: 'sub' }, 'Renewal and confirmation tasks · userscript v3.4.0'),
+      dryRow, tasksBox, row, phaseBox, pauseBox, logBox, sum);
     document.documentElement.append(style, fab, panel);
-    fab.onclick = () => { panel.hidden = !panel.hidden; };
+
+    // The tasks on the page with a tick box each; unticked ones are remembered and left alone.
+    function renderTasks() {
+      const tasks = listTasks();
+      const out = new Set(load().excluded || []);
+      tasksBox.hidden = !tasks.length;
+      tasksBox.replaceChildren(el('div', { class: 'head' }, 'Run on (untick to leave a task alone)'), ...tasks.map((t) => {
+        const box = el('input', { type: 'checkbox', 'data-key': taskKey(t) });
+        box.checked = !out.has(taskKey(t));
+        box.disabled = !!load().running;
+        box.onchange = () => save({ excluded: [...tasksBox.querySelectorAll('input')].filter((b) => !b.checked).map((b) => b.getAttribute('data-key')) });
+        const label = el('label'); label.append(box, t.name + (t.type ? ' · ' + t.type : ''));
+        return label;
+      }));
+    }
+    fab.onclick = () => { panel.hidden = !panel.hidden; if (!panel.hidden) renderTasks(); };
 
     function render() {
       const s = load();
       const on = !!s.running;
       startBtn.disabled = on; stopBtn.disabled = !on; dry.disabled = on;
+      tasksBox.querySelectorAll('input').forEach((b) => { b.disabled = on; });
+      pauseBox.hidden = !(on && s.paused);
+      pauseText.textContent = s.paused ? 'MyHub stopped at ' + s.paused.step + ': "' + s.paused.msg + '". Fix it on the page and click Continue there, or:' : '';
       const last = (s.logs || []).slice(-1)[0];
       phaseBox.textContent = on ? 'Working: ' + (s.phase || 'starting') : s.status === 'done' ? 'Finished.' : '';
       phaseBox.className = 'phase' + (!on && last && last.cls === 'fail' ? ' fail' : '');
@@ -501,6 +592,8 @@
     render();
 
     startBtn.onclick = () => start(dry.checked);
+    resumeBtn.onclick = () => { save({ resume: 'retry' }); };
+    skipBtn.onclick = () => { save({ resume: 'skip' }); };
     stopBtn.onclick = () => { stop(); log('Stopping after the current step...', 'warn'); render(); };
   }
 
