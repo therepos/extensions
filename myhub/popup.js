@@ -1,4 +1,4 @@
-// MyHub Auto-Complete, popup v2.7
+// MyHub Auto-Complete, popup v2.8
 // Finds the MyHub tab, makes sure the content script is loaded there, then flips the running flag.
 // Shows the content script's log, its current phase and warns when it stops reporting.
 
@@ -7,6 +7,7 @@ const ui = {
   start: $('startBtn'), stop: $('stopBtn'), box: $('statusBox'), progress: $('progress'), logs: $('logs'),
   summary: $('summary'), dry: $('dryRun'), options: $('optionsPanel'), note: $('runningNote'), conn: $('conn'), reset: $('resetLink'),
   taskPanel: $('taskPanel'), tasks: $('tasks'), pause: $('pauseBox'), pauseText: $('pauseText'), resume: $('resumeBtn'), skip: $('skipBtn'),
+  review: $('review'), answers: $('answers'), answersText: $('answersText'), builtin: $('builtinLink'),
   version: $('version'), update: $('update'), updateText: $('updateText'), release: $('releaseLink'), reload: $('reloadLink'), reload2: $('reloadLink2'),
 };
 const VERSION = chrome.runtime.getManifest().version;
@@ -15,7 +16,7 @@ const TAG = 'myhub-v';
 const CHECK_MS = 6 * 3600 * 1000;
 const MYHUB = 'https://myhub.avepointonlineservices.com/';
 const STALL_MS = 45000;
-const KEYS = ['running', 'dryRun', 'status', 'logs', 'completed', 'skipped', 'skippedNames', 'total', 'phase', 'heartbeat', 'error', 'paused'];
+const KEYS = ['running', 'dryRun', 'status', 'logs', 'completed', 'skipped', 'skippedNames', 'total', 'phase', 'heartbeat', 'error', 'paused', 'settings'];
 let state = {};
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -65,7 +66,10 @@ function render() {
 
   const paused = on && !stale && s.paused;
   ui.pause.style.display = paused ? 'block' : 'none';
-  if (paused) ui.pauseText.textContent = 'MyHub stopped at ' + s.paused.step + ': "' + s.paused.msg + '". Fix it in the MyHub tab and click Continue there, or:';
+  if (paused) { ui.pauseText.textContent = s.paused.text; ui.resume.textContent = s.paused.resume || 'Resume'; }
+  const a = s.settings;
+  ui.answers.style.display = a ? 'block' : 'none';
+  if (a) ui.answersText.textContent = 'Your answers: ' + (a.dropdowns || []).map((d) => d[0] || '(empty)').join(' > ') + '; ' + (a.radios || []).join(', ') + '; ' + (a.checkboxes || []).join(', ') + '.';
 
   let p = '';
   if (on && stale) p = 'No activity for ' + ago + 's. Is the MyHub tab still open and in the foreground? If it stays stuck: Stop, reload the MyHub tab, Start again.';
@@ -177,9 +181,10 @@ ui.start.addEventListener('click', async () => {
   }
   setConn('Page script ' + r + (tab.active ? '.' : '. Switch to the MyHub tab and keep it in front.'), 'ok');
   await chrome.storage.local.set({
-    running: true, dryRun: ui.dry.checked, status: 'running', logs: [], completed: 0, skipped: 0, skippedNames: [], total: 0,
+    running: true, dryRun: ui.dry.checked, review: ui.review.checked, status: 'running', logs: [], completed: 0, skipped: 0, skippedNames: [], total: 0,
     phase: 'Starting', heartbeat: Date.now(), error: '', paused: null, resume: '',
   });
+  ui.review.checked = false;
   ui.start.disabled = false;
 });
 
@@ -189,6 +194,8 @@ ui.skip.addEventListener('click', () => chrome.storage.local.set({ resume: 'skip
 ui.stop.addEventListener('click', () => {
   chrome.storage.local.set({ running: false, phase: 'Stopping after the current step' });
 });
+
+ui.builtin.addEventListener('click', (e) => { e.preventDefault(); chrome.storage.local.remove('settings'); });
 
 const reloadExt = (e) => { e.preventDefault(); chrome.runtime.reload(); };
 ui.reload.addEventListener('click', reloadExt);

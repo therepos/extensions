@@ -64,6 +64,10 @@
         <input type="checkbox" id="dryRun">
         <label for="dryRun">Dry run (click through but don't Submit)</label>
       </div>
+      <div class="option-row">
+        <input type="checkbox" id="review">
+        <label for="review">Review the form answers (pause on the first form to change and save them)</label>
+      </div>
       <div id="taskPanel" style="display:none;">
         <div class="tasks-head">Run on (untick to leave a task alone)</div>
         <div id="tasks" class="tasks"></div>
@@ -86,6 +90,7 @@
       You can close this popup, the automation runs inside the MyHub tab. Keep that tab open and in the
       foreground. Reopen the popup to see progress.
     </div>
+    <div class="note" id="answers" style="display:none;"><span id="answersText"></span> <a href="#" id="builtinLink">Use built-in answers</a></div>
     <div class="note"><a href="#" id="resetLink">Reset</a> clears a stuck run and the log.
       <a href="#" id="reloadLink2">Reload extension</a> after running myhub-setup.cmd.</div>
   </div>
