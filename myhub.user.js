@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MyHub Auto-Complete
 // @namespace    https://github.com/therepos/extensions
-// @version      3.4.0
+// @version      3.5.0
 // @description  Walk every MyHub renewal and confirmation task: answer Yes, Continue through the wizard, fill Business Context, Submit.
 // @author       therepos
 // @match        https://myhub.avepointonlineservices.com/*
@@ -21,19 +21,20 @@
  *   2. Tick Dry run to click through without submitting. Untick to submit for real.
  *   3. Untick the tasks to leave alone (for example a team you do not own). The choice is remembered.
  *   4. Start. Stop ends after the current step. Keep the tab open and in the foreground.
- *   5. When MyHub refuses a Continue with a message (such as "at least 2 owners"), the run pauses.
- *      Fix it on the page and click Continue there, or press Resume or Skip task in the panel.
+ *   5. When the run pauses, the panel says why. Deal with it on the page, then press the button it offers
+ *      (Resume, Save and resume, Answer Yes) or Skip task. MH hides the panel when it is in the way.
+ *   6. To change the form answers: tick Review the form answers, Start, change them on the page when it
+ *      pauses, press Save and resume. Use built-in answers goes back to CONFIG.
  *
  * Notes
- *   Business Context answers and the intake questions it may answer Yes to are in CONFIG below.
- *   An unknown intake question is logged with its wording and the task is skipped, never answered.
- *   Each dropdown lists acceptable options in order of preference. When none is offered, the log shows
- *   the options that were, and the task is skipped instead of submitting an incomplete form.
- *   Run state is kept in localStorage so a page reload resumes the run.
- *   The panel shows the current step while it waits. A skipped task logs what was on the page
- *   (heading and buttons) so the reason is visible.
- *   A task is skipped when it has no or an unknown intake question, no Continue or Submit, no secondary owner,
- *   or when a wizard page stays put for 90 seconds. Continue is retried while a page loads.
+ *   CONFIG holds the built-in answers. Your own answers, read from the page when you press Save and
+ *   resume, replace them and are kept in localStorage with the run state (a reload resumes the run).
+ *   The run pauses instead of guessing: a Continue refused with a message (such as "at least 2 owners"),
+ *   a dropdown with none of the saved options, a saved choice or tick box that is gone, a field left
+ *   unanswered, a refused Submit, an intake question never seen before. No answer for 15 minutes skips the task.
+ *   A dropdown keeps its older acceptable options as fall-backs behind the one you chose.
+ *   A task is skipped without asking when it has no intake question, no Continue or Submit, no
+ *   secondary owner, or when a wizard page stays put for 90 seconds. Continue is retried while a page loads.
  *   Same logic as the Edge extension in myhub/ (installed with myhub-setup.cmd), popup replaced by
  *   an in-page panel.
  */
@@ -84,6 +85,10 @@
     notify();
   }
   const phase = (text) => setStatus({ phase: text });
+  const put = (patch) => setStatus(patch);
+  const pauseState = () => { const d = load(); return { running: !!d.running, resume: d.resume || '' }; };
+  const loadSettings = () => { const d = load(); S = Object.assign(defaults(), d.settings || {}); review = !!d.review; };
+  const saveSettings = () => { save({ settings: S }); };
 
   /* ================= page helpers ================= */
 
@@ -160,7 +165,7 @@
   const pageLines = () => (document.body.innerText || '').split('\n').map(cleanText).filter(Boolean);
   const boxedLines = () => [...document.querySelectorAll('[role="alert"], [role="alertdialog"], [role="dialog"], .ms-MessageBar, [class*="error" i]')]
     .filter((e) => visible(e) && !inPanel(e)).flatMap((e) => (e.innerText || '').split('\n').map(cleanText)).filter(Boolean);
-  const BLOCK_RE = /at least|must|required|cannot|can't|unable|error|invalid|not allowed|failed|needs? |please (add|select|assign|enter|provide|specify|choose)/i;
+  const BLOCK_RE = /at least|must|required|cannot|can't|unable|error|invalid|not allowed|failed|needs? |please (add|select|assign|enter|provide|specify|choose|complete|fill)/i;
   // What MyHub answered to a Continue that did not move on: lines that were not on the page before the click
   // (base) and read like a refusal, or sit in an alert or dialog. Notes the page always shows are in base.
   function blocker(base) {
@@ -193,7 +198,18 @@
     }
   }
 
-  /* ================= Business Context form ================= */
+  /* ================= answers and form ================= */
+
+  // The answers in use: CONFIG until the user saves their own from the page (Save and resume).
+  const defaults = () => ({ dropdowns: CONFIG.dropdowns.map((d) => d.slice()), radios: [CONFIG.purpose, CONFIG.classification],
+    checkboxes: CONFIG.contentTypes.slice(), intake: CONFIG.intake.slice(), accepted: [] });
+  let S = defaults(), review = false, picked = [];
+
+  const formInputs = (sel) => [...document.querySelectorAll(sel)].filter((e) => !inPanel(e));
+  const combos = () => formInputs('input[role="combobox"]');
+  const hasForm = () => formInputs('input[role="combobox"], input[type="radio"], input[type="checkbox"]').length > 0;
+  const parentText = (i) => cleanText(i.parentElement && i.parentElement.innerText);
+  const fieldLabel = (i) => parentText(i) || cleanText(i.getAttribute('aria-label')) || cleanText(i.name) || cleanText(i.value);
 
   // Pick the first acceptable option of a dropdown: exact text first, then an option starting with the text.
   const matchOption = (texts, wanted) => {
@@ -202,12 +218,15 @@
     return -1;
   };
 
-  // { ok, picked, options }: options lists what the dropdown offered when nothing matched.
-  async function fillCombo(index, wanted) {
-    const inputs = document.querySelectorAll('input[role="combobox"]');
+  // { ok, picked, value, kept, options }: options lists what the dropdown offered when nothing matched.
+  // keep = a dropdown that already has a value is the user's choice and is left alone.
+  async function fillCombo(index, wanted, keep) {
+    const inputs = combos();
     if (index >= inputs.length) return { ok: false, options: [] };
     const inp = inputs[index];
-    if (inp.value && matchOption([cleanText(inp.value)], wanted) >= 0) return { ok: true, picked: cleanText(inp.value) + ' (already set)' };
+    const cur = cleanText(inp.value);
+    if (cur && keep) return { ok: true, kept: true, value: cur, picked: cur + ' (kept)' };
+    if (cur && matchOption([cur], wanted) >= 0) return { ok: true, value: cur, picked: cur + ' (already set)' };
     const arrow = (inp.closest('.ms-ComboBox') || inp.parentElement)?.querySelector('button');
     if (!arrow) return { ok: false, options: [] };
     let options = [];
@@ -217,7 +236,7 @@
       const opts = [...document.querySelectorAll('[role="option"]')];
       options = opts.map((o) => cleanText(o.innerText));
       const i = matchOption(options, wanted);
-      if (i >= 0) { opts[i].click(); await sleep(2000); return { ok: true, picked: options[i] }; }
+      if (i >= 0) { opts[i].click(); await sleep(2000); return { ok: true, value: options[i], picked: options[i] }; }
       document.body.click();
       await sleep(1000);
     }
@@ -225,8 +244,7 @@
   }
 
   function pick(sel, match) {
-    for (const input of document.querySelectorAll(sel)) {
-      if (inPanel(input)) continue;
+    for (const input of formInputs(sel)) {
       if (match(input)) {
         if (!input.checked) { input.click(); input.dispatchEvent(new Event('change', { bubbles: true })); }
         return true;
@@ -234,33 +252,126 @@
     }
     return false;
   }
-  const clickRadio = (label) => pick('input[type="radio"]', (r) => (r.parentElement?.innerText?.trim() || '').startsWith(label));
+  const clickRadio = (label) => pick('input[type="radio"]', (r) => fieldLabel(r) === label || parentText(r).startsWith(label));
   const clickCheckbox = (label) => pick('input[type="checkbox"]', (c) =>
-    (c.name || '').includes(label) || (c.parentElement?.innerText?.trim() || '').startsWith(label));
+    fieldLabel(c) === label || (c.name || '').includes(label) || parentText(c).startsWith(label));
 
-  // Returns the fields it could not set. Nothing is submitted while that list is not empty.
-  async function fillBusinessContext() {
+  // Sets the saved answers and returns what it could not set. keep = after the user worked on the form:
+  // only empty dropdowns are filled, choices and tick boxes are left as the user set them.
+  async function fillForm(keep) {
     const problems = [];
-    for (let i = 0; i < CONFIG.dropdowns.length; i++) {
-      const wanted = CONFIG.dropdowns[i];
-      phase('Business Context: dropdown ' + (i + 1) + ' of ' + CONFIG.dropdowns.length);
+    if (!keep) picked = [];
+    let failed = false;
+    for (let i = 0; i < S.dropdowns.length; i++) {
+      const wanted = S.dropdowns[i] || [];
+      if (!wanted.length) continue;
+      await phase('Form: dropdown ' + (i + 1) + ' of ' + S.dropdowns.length);
       let found = false;
       for (let w = 0; w < 10; w++) {
-        if (document.querySelectorAll('input[role="combobox"]').length > i) { found = true; break; }
+        if (combos().length > i) { found = true; break; }
         await sleep(1500);
       }
-      if (!found) { log('    Dropdown ' + (i + 1) + ': did not appear.', 'fail'); problems.push('dropdown ' + (i + 1) + ' missing'); break; }
-      const r = await fillCombo(i, wanted);
-      if (r.ok) log('    Dropdown ' + (i + 1) + ': ' + r.picked, 'ok');
-      else { log('    Dropdown ' + (i + 1) + ': none of ' + wanted.join(' | ') + ' found. Options: ' + (r.options.join(' | ') || 'none'), 'fail'); problems.push('dropdown ' + (i + 1)); }
+      if (!found) {
+        log('    Dropdown ' + (i + 1) + ': did not appear.', 'fail');
+        if (!failed && !keep) problems.push('dropdown ' + (i + 1) + ' did not appear');
+        break;
+      }
+      const r = await fillCombo(i, wanted, keep);
+      if (r.ok) { if (!r.kept) picked[i] = r.value; log('    Dropdown ' + (i + 1) + ': ' + r.picked, 'ok'); }
+      else { failed = true; log('    Dropdown ' + (i + 1) + ': none of ' + wanted.join(' | ') + ' found. Options: ' + (r.options.join(' | ') || 'none'), 'fail'); }
       await sleep(2500);
     }
+    if (keep) return problems;
     await sleep(1000);
-    const p = clickRadio(CONFIG.purpose); log('    Purpose: ' + CONFIG.purpose + (p ? '' : ' (not found)'), p ? 'ok' : 'fail'); if (!p) problems.push('purpose'); await sleep(500);
-    for (const ct of CONFIG.contentTypes) { const c = clickCheckbox(ct); log('    Content: ' + ct + (c ? '' : ' (not found)'), c ? 'ok' : 'fail'); if (!c) problems.push('content'); await sleep(300); }
-    const k = clickRadio(CONFIG.classification); log('    Classification: ' + CONFIG.classification + (k ? '' : ' (not found)'), k ? 'ok' : 'fail'); if (!k) problems.push('classification');
+    for (const l of S.radios) { const ok = clickRadio(l); log('    Choice: ' + l + (ok ? '' : ' (not found)'), ok ? 'ok' : 'fail'); if (!ok) problems.push('choice "' + l + '" not found'); await sleep(400); }
+    for (const l of S.checkboxes) { const ok = clickCheckbox(l); log('    Tick: ' + l + (ok ? '' : ' (not found)'), ok ? 'ok' : 'fail'); if (!ok) problems.push('tick box "' + l + '" not found'); await sleep(300); }
     await sleep(2000);
     return problems;
+  }
+
+  // Fields still unanswered: empty dropdowns and groups of choices with none selected.
+  function formGaps() {
+    const gaps = [];
+    combos().forEach((c, i) => { if (!cleanText(c.value)) gaps.push('dropdown ' + (i + 1) + ' is empty'); });
+    const groups = new Map();
+    for (const r of formInputs('input[type="radio"]')) {
+      const k = r.name || r.closest('[role="radiogroup"], fieldset') || document.body;
+      groups.set(k, (groups.get(k) || []).concat(r));
+    }
+    for (const g of groups.values()) if (!g.some((r) => r.checked)) gaps.push('no choice made among ' + g.slice(0, 3).map(fieldLabel).join(' / '));
+    return gaps;
+  }
+  const openGaps = () => formGaps().filter((g) => !S.accepted.includes(g));
+
+  // Read the form as it stands and keep it as the answers for later tasks. A dropdown value the user chose
+  // goes first in that dropdown's list, the older acceptable options stay behind it as fall-backs.
+  // accept = gaps the user saw and left open: not asked about again.
+  async function saveAnswers(accept) {
+    if (!hasForm()) return;
+    const vals = combos().map((c) => cleanText(c.value));
+    // An empty dropdown may be holding back the ones after it: then the saved ones beyond the form are kept.
+    const n = vals.every(Boolean) ? vals.length : Math.max(vals.length, S.dropdowns.length);
+    S.dropdowns = Array.from({ length: n }, (x, i) => {
+      const v = vals[i] || '', old = S.dropdowns[i] || [];
+      if (!v || v === picked[i] || (picked[i] === undefined && matchOption([v], old) >= 0)) return old;
+      return [v].concat(old.filter((y) => y !== v));
+    });
+    const checked = (sel) => [...new Set(formInputs(sel).filter((x) => x.checked).map(fieldLabel).filter(Boolean))];
+    S.radios = checked('input[type="radio"]');
+    S.checkboxes = checked('input[type="checkbox"]');
+    S.accepted = [...new Set(S.accepted.concat(accept))];
+    await saveSettings();
+    log('  Saved as your answers: ' + S.dropdowns.map((d) => d[0] || '(empty)').join(' > ') + '; ' + S.radios.join(', ') + '; ' + S.checkboxes.join(', '), 'ok');
+  }
+
+  // Hand over to the user and wait. p.text says what is needed, p.resume names the Resume button,
+  // p.here() is true while the page in question is still up, p.moved() when the user went on by hand.
+  // 'retry' = Resume pressed, 'skip' = Skip task pressed, 'moved', 'left' (page closed), 'timeout', 'stopped'.
+  async function waitForUser(p) {
+    log('  ' + p.text, 'warn');
+    await put({ paused: { text: p.text, resume: p.resume || 'Resume' }, resume: '' });
+    const t0 = Date.now();
+    let gone = 0;
+    try {
+      for (;;) {
+        const d = await pauseState();
+        if (!d.running) return 'stopped';
+        if (d.resume) { await put({ resume: '' }); return d.resume === 'skip' ? 'skip' : 'retry'; }
+        gone = p.here() ? 0 : gone + 1;
+        if (gone > 5) return 'left';
+        if (!gone && p.moved()) { log('  The page moved on, continuing.', 'ok'); return 'moved'; }
+        if (Date.now() - t0 > PAUSE_MS) return 'timeout';
+        await phase('Waiting for you');
+        await sleep(1000);
+      }
+    } finally { await put({ paused: null }); }
+  }
+  // The pause ended without an answer to act on: the task is skipped.
+  function endPause(r) {
+    log(r === 'skip' ? '  Skip task pressed.' : r === 'left' ? '  The task was closed on the page, skipping it.'
+      : '  No answer for ' + Math.round(PAUSE_MS / 60000) + ' minutes, skipping the task.', 'warn');
+    if (r !== 'left') clickButton('Cancel');
+    return false;
+  }
+  const SAVE_HINT = ' Set the answers on the page (do not press Submit), then press Save and resume: they become your answers from now on.';
+
+  // Fill the form; when something cannot be set, is left unanswered, or a review was asked for, the user
+  // completes it on the page and it is saved. 'ok', or how the pause ended.
+  async function completeForm() {
+    const problems = await fillForm(false);
+    let gaps = openGaps();
+    let need = problems.concat(gaps);
+    while (need.length || review) {
+      const r = await waitForUser({ text: (need.length ? 'The form needs you: ' + need.join('; ') + '.' : 'The form is filled with the saved answers.') + SAVE_HINT,
+        resume: 'Save and resume', here: () => !!findButton('Submit'), moved: () => false });
+      if (r !== 'retry') return r;
+      if (review) { review = false; await put({ review: false }); }
+      await fillForm(true);                              // what the user's choice unlocked is filled from the saved answers
+      const now = openGaps();
+      await saveAnswers(now.filter((g) => gaps.includes(g)));   // a gap listed and left open is the user's decision
+      need = gaps = now.filter((g) => !gaps.includes(g));
+    }
+    return 'ok';
   }
 
   /* ================= one task ================= */
@@ -280,41 +391,19 @@
     return headline() || 'Step ' + (step + 1);
   }
 
-  const intakeMarker = () => pageHas('Required intake question') || CONFIG.intake.some((q) => pageHas(q));
-  const knownIntake = () => CONFIG.intake.find((q) => pageHas(q)) || '';
-  // The question shown under the "Required intake question" badge, for the log.
-  function intakeText() {
+  const knownIntake = () => { const t = cleanText(document.body.innerText); return S.intake.find((q) => t.includes(cleanText(q))) || ''; };
+  const intakeMarker = () => pageHas('Required intake question') || !!knownIntake();
+  // The lines shown under the "Required intake question" badge: the question, then its hint.
+  function intakeLines() {
     const lines = mainText().split('\n').map(cleanText).filter(Boolean);
     const i = lines.findIndex((l) => /Required intake question/i.test(l));
-    return (i >= 0 ? lines.slice(i + 1, i + 3) : lines.filter((l) => /\?$/.test(l)).slice(0, 2)).join(' ').slice(0, 160);
+    return i >= 0 ? lines.slice(i + 1, i + 3) : lines.filter((l) => /\?$/.test(l)).slice(0, 2);
   }
+  const intakeText = () => intakeLines().join(' ').slice(0, 160);
+  const intakeQuestion = () => (intakeLines()[0] || '').slice(0, 160);
   const wizardButton = () => (findButton('Submit') ? 'submit' : findButton('Continue') ? 'continue' : null);
 
-  // MyHub refused a Continue with a message. Wait for the user, who fixes it and clicks Continue on the page
-  // ('moved'), or presses Resume ('retry') or Skip task ('skip') in the panel. Also 'left', 'timeout', 'stopped'.
-  async function waitForUser(label, said) {
-    const text = said.join(' ').slice(0, 200);
-    log('  ' + label + ': MyHub says "' + text + '". Paused: fix it on the page and click Continue there, or press Resume or Skip task.', 'warn');
-    setStatus({ paused: { step: label, msg: text }, resume: '' });
-    const t0 = Date.now();
-    let gone = 0;
-    try {
-      for (;;) {
-        const d = load();
-        if (!d.running) return 'stopped';
-        if (d.resume) { save({ resume: '' }); if (d.resume !== 'skip') log('  Resume pressed, trying Continue again.', 'info'); return d.resume === 'skip' ? 'skip' : 'retry'; }
-        const wb = wizardButton();
-        gone = wb ? 0 : gone + 1;
-        if (gone > 5) return 'left';
-        if (wb === 'submit' || (wb && stepLabel(0) !== label)) { log('  The page moved on, continuing.', 'ok'); return 'moved'; }
-        if (Date.now() - t0 > PAUSE_MS) return 'timeout';
-        phase('Waiting for you on ' + label);
-        await sleep(1000);
-      }
-    } finally { setStatus({ paused: null }); }
-  }
-
-  /* returns true = completed, false = skipped, null = stopped */
+  // true = completed, false = skipped, null = stopped
   async function processTask(name, dryRun) {
     log('Processing: ' + name, 'info');
 
@@ -324,13 +413,17 @@
       if (got === 'stopped') return null;
       if (got !== 'intake') break;
       const q = knownIntake();
-      if (!q) {
-        log('  Unknown intake question, not answering: "' + (intakeText() || '?') + '". Add it to CONFIG.intake if Yes is the right answer.', 'warn');
-        clickButton('Cancel');
-        return false;
-      }
+      if (q) { clickButton('Yes'); yes++; log('  Clicked Yes: ' + q, 'ok'); await sleep(1500); continue; }
+      // A question never seen before: the user decides, and a Yes is remembered for later tasks.
+      const asked = intakeQuestion();
+      const r = await waitForUser({ text: 'New question: "' + (intakeText() || '?') + '". Press Answer Yes to answer Yes now and from now on, or answer it on the page yourself.',
+        resume: 'Answer Yes', here: () => !!(findButton('Yes') || wizardButton()), moved: () => !!wizardButton() || intakeQuestion() !== asked });
+      if (r === 'stopped') return null;
+      if (r === 'moved') { yes++; continue; }
+      if (r !== 'retry') return endPause(r);
+      if (asked && !S.intake.includes(asked)) { S.intake.push(asked); await saveSettings(); log('  Remembered: answer Yes to "' + asked + '"', 'ok'); }
       clickButton('Yes'); yes++;
-      log('  Clicked Yes: ' + q, 'ok');
+      log('  Clicked Yes: ' + (asked || '?'), 'ok');
       await sleep(1500);
     }
     if (!yes) { log('  No intake question found, skipping. ' + where(), 'warn'); return false; }
@@ -345,26 +438,32 @@
       if (!got) { log('  Step ' + (steps + 1) + ': no Submit or Continue after 15s. ' + where(), 'fail'); return false; }
 
       if (got === 'submit') {
-        if (pageHas('Business Context')) {
+        if (pageHas('Business Context') || hasForm()) {
           log('  Filling Business Context...', 'info');
-          const problems = await fillBusinessContext();
-          if (problems.length) {
-            log('  Business Context incomplete (' + problems.join(', ') + '), not submitting. Fix CONFIG and run again.', 'fail');
-            clickButton('Cancel');
-            return false;
-          }
+          const r = await completeForm();
+          if (r === 'stopped') return null;
+          if (r !== 'ok') return endPause(r);
           log('  Business Context filled.', 'ok');
           await sleep(1000);
         }
         if (dryRun) { log('  [DRY RUN] Would click Submit. Clicking Cancel.', 'warn'); clickButton('Cancel'); return true; }
-        const before = snapshot();
-        phase('Submitting');
-        clickButton('Submit');
-        const moved = await waitFor(() => (snapshot() !== before ? 'changed' : null), 10000, 'Waiting for the submit to go through');
-        if (moved === 'stopped') return null;
-        if (!moved) { log('  Submit did not go through. ' + where(), 'fail'); clickButton('Cancel'); return false; }
-        log('  Submitted.', 'ok');
-        return true;
+        for (;;) {
+          const before = snapshot(), lines = new Set(pageLines());
+          await phase('Submitting');
+          clickButton('Submit');
+          const moved = await waitFor(() => (!findButton('Submit') || snapshot() !== before ? 'changed' : null), 10000, 'Waiting for the submit to go through');
+          if (moved === 'stopped') return null;
+          await sleep(500);
+          const said = findButton('Submit') ? blocker(lines) : [];
+          if (moved && !said.length) { log('  Submitted.', 'ok'); return true; }
+          // Submit refused: the user corrects the form, it is saved and Submit is pressed again.
+          const r = await waitForUser({ text: 'MyHub did not accept the Submit' + (said.length ? ': "' + said.join(' ').slice(0, 200) + '"' : '') + '.' + SAVE_HINT,
+            resume: 'Save and resume', here: () => !!findButton('Submit'), moved: () => false });
+          if (r === 'stopped') return null;
+          if (r !== 'retry') return endPause(r);
+          await fillForm(true);
+          await saveAnswers([]);
+        }
       }
 
       if (stepLabel(steps) === 'Workspace Owners' && !secondaryOwnerOk()) {
@@ -398,15 +497,11 @@
       // Same page and a new message: MyHub refused the Continue. Hand over to the user instead of clicking again.
       const said = wizardButton() === 'continue' && stepLabel(steps) === label ? blocker(base) : [];
       if (said.length) {
-        const p0 = Date.now();
-        const r = await waitForUser(label, said);
+        const p0 = Date.now(), at = label;
+        const r = await waitForUser({ text: 'MyHub stopped at ' + at + ': "' + said.join(' ').slice(0, 200) + '". Fix it on the page and click Continue there, or press Resume to try Continue again.',
+          here: () => !!wizardButton(), moved: () => wizardButton() === 'submit' || stepLabel(0) !== at });
         if (r === 'stopped') return null;
-        if (r === 'left') { log('  The task was closed, skipping it.', 'warn'); return false; }
-        if (r === 'skip' || r === 'timeout') {
-          log(r === 'skip' ? '  Skip task pressed.' : '  No answer for ' + Math.round(PAUSE_MS / 60000) + ' minutes, skipping the task.', 'warn');
-          clickButton('Cancel');
-          return false;
-        }
+        if (r !== 'retry' && r !== 'moved') return endPause(r);
         t0 += Date.now() - p0; sameSince = Date.now(); clicks = 0; holdBase = r === 'retry';
       }
     }
@@ -420,6 +515,7 @@
     if (loopActive || !running()) return;
     loopActive = true;
     const dryRun = !!load().dryRun;
+    loadSettings();
     let completed = 0, skipped = 0, total = 0;
     const skippedNames = [];
     const attempted = new Set();
@@ -487,13 +583,13 @@
     }
   }
 
-  function start(dryRun) {
-    save({ running: true, dryRun, status: 'running', paused: null, resume: '', logs: [], completed: 0, skipped: 0, skippedNames: [], total: 0, phase: 'Starting' });
+  function start(dryRun, reviewForm) {
+    save({ running: true, dryRun, review: !!reviewForm, status: 'running', paused: null, resume: '', logs: [], completed: 0, skipped: 0, skippedNames: [], total: 0, phase: 'Starting' });
     run();
   }
   const stop = () => { save({ running: false }); };
 
-  window.MH = { CONFIG, start, stop, state: load, run, processTask, fillBusinessContext, listTasks, blocker };
+  window.MH = { CONFIG, start, stop, state: load, run, processTask, fillForm, formGaps, saveAnswers, listTasks, blocker, answers: () => S };
 
   /* ================= in-page panel ================= */
 
@@ -503,9 +599,11 @@
   cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,.2); }
 #mh-panel { position: fixed; right: 16px; bottom: 56px; z-index: 2147483647; width: 360px; box-sizing: border-box;
   padding: 14px; border: 1px solid #dadce0; border-radius: 10px; background: #fff; color: #1f1f1f;
-  box-shadow: 0 4px 16px rgba(0,0,0,.25); font: 13px/1.45 system-ui, sans-serif; text-align: left; }
+  box-shadow: 0 4px 16px rgba(0,0,0,.25); font: 13px/1.45 system-ui, sans-serif; text-align: left;
+  max-height: calc(100vh - 72px); overflow: auto; }
 #mh-panel h1 { font-size: 14px; margin: 0 0 2px; }
 #mh-panel .sub { color: #5f6368; font-size: 11px; margin-bottom: 10px; }
+#mh-panel .sum ~ .sub { margin: 8px 0 6px; }
 #mh-panel button { font: inherit; padding: 7px 12px; border-radius: 6px; border: 1px solid #dadce0;
   background: #fff; color: #1f1f1f; cursor: pointer; }
 #mh-panel button:hover:not(:disabled) { background: #f1f3f4; }
@@ -545,6 +643,11 @@
     const logBox = el('div', { class: 'log' });
     const sum = el('div', { class: 'sum' });
     const dryRow = el('div', { class: 'row' }); dryRow.append(dryLabel);
+    const rev = el('input', { type: 'checkbox', id: 'mh-review' });
+    const revLabel = el('label', { for: 'mh-review' }); revLabel.append(rev, 'Review the form answers (pause on the first form to change and save them)');
+    const revRow = el('div', { class: 'row' }); revRow.append(revLabel);
+    const answers = el('div', { class: 'sub' });
+    const resetBtn = el('button', { type: 'button' }, 'Use built-in answers');
     const tasksBox = el('div', { class: 'tasks', hidden: '' });
     const pauseText = el('div');
     const resumeBtn = el('button', { type: 'button', class: 'primary' }, 'Resume');
@@ -552,8 +655,8 @@
     const pauseRow = el('div', { class: 'row' }); pauseRow.append(resumeBtn, skipBtn);
     const pauseBox = el('div', { class: 'pause', hidden: '' }); pauseBox.append(pauseText, pauseRow);
     const row = el('div', { class: 'row' }); row.append(startBtn, stopBtn);
-    panel.append(el('h1', {}, 'MyHub Auto-Complete'), el('div', { class: 'sub' }, 'Renewal and confirmation tasks · userscript v3.4.0'),
-      dryRow, tasksBox, row, phaseBox, pauseBox, logBox, sum);
+    panel.append(el('h1', {}, 'MyHub Auto-Complete'), el('div', { class: 'sub' }, 'Renewal and confirmation tasks · userscript v3.5.0'),
+      dryRow, revRow, tasksBox, row, phaseBox, pauseBox, logBox, sum, answers, resetBtn);
     document.documentElement.append(style, fab, panel);
 
     // The tasks on the page with a tick box each; unticked ones are remembered and left alone.
@@ -575,10 +678,14 @@
     function render() {
       const s = load();
       const on = !!s.running;
-      startBtn.disabled = on; stopBtn.disabled = !on; dry.disabled = on;
+      startBtn.disabled = on; stopBtn.disabled = !on; dry.disabled = on; rev.disabled = on;
+      const a = s.settings;
+      answers.textContent = a ? 'Your answers: ' + (a.dropdowns || []).map((d) => d[0] || '(empty)').join(' > ') + '; ' + (a.radios || []).join(', ') + '; ' + (a.checkboxes || []).join(', ') : '';
+      resetBtn.hidden = !a || on;
       tasksBox.querySelectorAll('input').forEach((b) => { b.disabled = on; });
       pauseBox.hidden = !(on && s.paused);
-      pauseText.textContent = s.paused ? 'MyHub stopped at ' + s.paused.step + ': "' + s.paused.msg + '". Fix it on the page and click Continue there, or:' : '';
+      pauseText.textContent = s.paused ? s.paused.text : '';
+      resumeBtn.textContent = (s.paused && s.paused.resume) || 'Resume';
       const last = (s.logs || []).slice(-1)[0];
       phaseBox.textContent = on ? 'Working: ' + (s.phase || 'starting') : s.status === 'done' ? 'Finished.' : '';
       phaseBox.className = 'phase' + (!on && last && last.cls === 'fail' ? ' fail' : '');
@@ -591,7 +698,8 @@
     dry.checked = !!load().dryRun;
     render();
 
-    startBtn.onclick = () => start(dry.checked);
+    startBtn.onclick = () => { start(dry.checked, rev.checked); rev.checked = false; };
+    resetBtn.onclick = () => { save({ settings: null }); render(); };
     resumeBtn.onclick = () => { save({ resume: 'retry' }); };
     skipBtn.onclick = () => { save({ resume: 'skip' }); };
     stopBtn.onclick = () => { stop(); log('Stopping after the current step...', 'warn'); render(); };

@@ -45,11 +45,14 @@ mock carries the left step column because that is what broke page detection on t
 the mock, including a tab opened before the extension loaded; the GitHub releases API is stubbed. Live site cannot be tested here, it needs the
 user's login; after a MyHub UI change run once with Dry run and read the log.
 
-Keep `myhub/content.js` logic in step with `myhub.user.js`; both carry the same CONFIG (answers and the
-intake questions allowed a Yes).
-Both let the user untick tasks (remembered as `excluded`) and pause when MyHub refuses a Continue with a
-message: the user fixes it and clicks Continue on the page, or presses Resume or Skip task. The mock's
-Team Zeta (unticked) and Team Epsilon (one owner) cover these.
+Keep `myhub/content.js` logic in step with `myhub.user.js`. CONFIG in both holds only the built-in answers;
+the user's own (`settings`: dropdown preferences, choices, tick boxes, intake questions allowed a Yes) are read
+from the page when they press Save and resume or Answer Yes, and replace CONFIG. The scripts never guess:
+an unticked task (`excluded`) is left alone, and a refused Continue or Submit, a form field that cannot be set
+or is left unanswered, and a new intake question pause for the user (Resume / Skip task). So a renamed option
+or a new field needs no code change; a new kind of wizard page or renamed buttons still does. The mock's
+Team Zeta (unticked), Mystery Team (new question), Team Delta (missing option) and Team Epsilon (one owner)
+cover these; the two test runs answer the pauses differently.
 
 ## Reference
 
