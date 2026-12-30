@@ -29,6 +29,57 @@ exit /b %RC%
 
 $ErrorActionPreference = 'Stop'
 
+# Status lines as in therepos/windows: Green, Yellow, Red and Gray give the tag
+function Say([string]$Msg, [string]$Color = 'Gray') {
+    $tag = @{ Green = ' OK '; Yellow = 'WARN'; Red = 'FAIL'; Gray = 'INFO' }[$Color]
+    Write-Host "  [$tag]" -ForegroundColor $Color -NoNewline
+    Write-Host " $Msg"
+}
+# The live line "[ /  ] Label  0:15", turning in place while $Work runs: the same as in therepos/windows and
+# therepos/proxmox. Returns what $Work returns; the time is in $script:LiveTime. $Work must not print or ask.
+$script:LiveTime = ''
+function Invoke-Live([string]$Label, [scriptblock]$Work) {
+    # PowerShell's own bar would draw over the line; Expand-Archive reads only the global setting
+    $global:ProgressPreference = 'SilentlyContinue'
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $live = $Host.Name -notlike '*ISE*'
+    try { if ([Console]::IsOutputRedirected) { $live = $false } } catch { $live = $false }
+    if ($live) {
+        # A second runspace draws it, so the download itself runs as usual
+        $stop = New-Object Threading.ManualResetEvent $false
+        $drawer = [PowerShell]::Create()
+        [void]$drawer.AddScript({
+            param($Label, $Stop, $Clock)
+            $width = 79; try { $width = [Math]::Max(40, [Console]::WindowWidth - 1) } catch {}
+            $color = [Console]::ForegroundColor
+            $n = 0
+            do {
+                $time = '  {0}:{1:00}' -f [int][Math]::Floor($Clock.Elapsed.TotalMinutes), $Clock.Elapsed.Seconds
+                $room = $width - 9 - $time.Length
+                $text = if ($Label.Length -gt $room) { $Label.Substring(0, $room) } else { $Label }
+                [Console]::ForegroundColor = 'Cyan'
+                [Console]::Write("`r  [ " + ('|', '/', '-', '\')[$n % 4] + '  ] ')
+                [Console]::ForegroundColor = $color
+                [Console]::Write($text)
+                [Console]::ForegroundColor = 'DarkGray'
+                [Console]::Write($time)
+                [Console]::ForegroundColor = $color
+                $n++
+            } while (-not $Stop.WaitOne(250))
+            [Console]::Write("`r" + (' ' * $width) + "`r")
+        }).AddArgument($Label).AddArgument($stop).AddArgument($clock)
+        $run = $drawer.BeginInvoke()
+    } else { Say $Label }
+    try { & $Work } finally {
+        if ($live) {
+            [void]$stop.Set()
+            try { [void]$drawer.EndInvoke($run) } catch {}
+            $drawer.Dispose(); $stop.Dispose()
+        }
+        $script:LiveTime = '{0}:{1:00}' -f [int][Math]::Floor($clock.Elapsed.TotalMinutes), $clock.Elapsed.Seconds
+    }
+}
+
 # ═════════════════════════════════════════════════════════════
 # CONFIG
 # ═════════════════════════════════════════════════════════════
@@ -57,11 +108,11 @@ function Get-InstalledVersion {
 
 function Resolve-Release {
     # Latest release whose tag starts with our prefix, by version number, and the zip asset in it.
-    Write-Host "  Finding latest $ExtName release..."
-
     $apiUrl = "https://api.github.com/repos/$GithubRepo/releases?per_page=50"
     try {
-        $releases = Invoke-RestMethod -Uri $apiUrl -Headers @{ 'User-Agent' = 'myhub-setup' } -ErrorAction Stop
+        $releases = Invoke-Live "Finding the latest $ExtName release" {
+            Invoke-RestMethod -Uri $apiUrl -Headers @{ 'User-Agent' = 'myhub-setup' } -ErrorAction Stop
+        }
     } catch {
         throw "Cannot reach GitHub API: $($_.Exception.Message)"
     }
@@ -83,7 +134,7 @@ function Resolve-Release {
         throw "$AssetFile not found in release $($matched.tag_name)"
     }
 
-    Write-Host "  Found: $($matched.tag_name)" -ForegroundColor Green
+    Say "Found $($matched.tag_name)  $script:LiveTime" 'Green'
     return @{ tag = $matched.tag_name; version = $matched.tag_name.Substring($TagPrefix.Length); url = $asset.browser_download_url }
 }
 
@@ -94,10 +145,11 @@ function Install-Extension($rel) {
     $tmpZip = Join-Path $env:TEMP "myhub-ext-$stamp.zip"
     $tmpDir = Join-Path $env:TEMP "myhub-ext-$stamp"
 
-    Write-Host "  Downloading $AssetFile ..."
     try {
-        Invoke-WebRequest -Uri $rel.url -OutFile $tmpZip -ErrorAction Stop
-        Expand-Archive -Path $tmpZip -DestinationPath $tmpDir -Force
+        Invoke-Live "Downloading $AssetFile" {
+            Invoke-WebRequest -Uri $rel.url -OutFile $tmpZip -UseBasicParsing -ErrorAction Stop
+            Expand-Archive -Path $tmpZip -DestinationPath $tmpDir -Force
+        }
         if (-not (Test-Path (Join-Path $tmpDir 'manifest.json'))) { throw 'manifest.json missing in the download' }
 
         if (Test-Path $DestDir) {
@@ -106,10 +158,10 @@ function Install-Extension($rel) {
             New-Item -Path $DestDir -ItemType Directory -Force | Out-Null
         }
         Copy-Item -Path (Join-Path $tmpDir '*') -Destination $DestDir -Recurse -Force
-        Write-Host "  Installed $($rel.tag) into $DestDir" -ForegroundColor Green
+        Say "Installed $($rel.tag) into $DestDir  $script:LiveTime" 'Green'
     } catch {
-        Write-Host "  Install failed: $($_.Exception.Message)" -ForegroundColor Red
-        Write-Host "  Check your internet connection." -ForegroundColor Yellow
+        Say "Install failed: $($_.Exception.Message)" 'Red'
+        Say "Check your internet connection." 'Yellow'
         Read-Host "`n  Press Enter to exit"
         exit 1
     } finally {
@@ -156,35 +208,35 @@ if ($installed) {
     switch ($ans.Trim().ToUpper()) {
         'U' {
             try { $rel = Resolve-Release } catch {
-                Write-Host "  $($_.Exception.Message)" -ForegroundColor Red
+                Say "$($_.Exception.Message)" 'Red'
                 Read-Host "`n  Press Enter to exit"
                 exit 1
             }
             if ($rel.version -eq $installed) {
                 $again = Read-Host "  v$installed is already the latest. Reinstall anyway? (Y/N)"
-                if ($again.Trim().ToUpper() -ne 'Y') { Write-Host '  Cancelled.'; Read-Host "`n  Press Enter to exit"; exit 0 }
+                if ($again.Trim().ToUpper() -ne 'Y') { Say 'Cancelled'; Read-Host "`n  Press Enter to exit"; exit 0 }
             }
             Install-Extension $rel
             Write-Host ''
-            Write-Host '  Updated. In Edge, open the MyHub popup and click "Reload extension"' -ForegroundColor Green
-            Write-Host '  (or edge://extensions > Reload). No need to restart Edge.' -ForegroundColor Green
+            Say 'Updated. In Edge, open the MyHub popup and click "Reload extension"' 'Green'
+            Say '(or edge://extensions > Reload). No need to restart Edge.' 'Green'
         }
         'R' {
             try {
                 Remove-Item -Path $DestDir -Recurse -Force -ErrorAction Stop
-                Write-Host "  Removed $DestDir." -ForegroundColor Green
-                Write-Host "  In Edge, open edge://extensions and click Remove on $ExtName." -ForegroundColor Green
+                Say "Removed $DestDir." 'Green'
+                Say "In Edge, open edge://extensions and click Remove on $ExtName." 'Green'
             } catch {
-                Write-Host "  ERROR: Could not remove $DestDir." -ForegroundColor Red
+                Say "Could not remove $DestDir." 'Red'
             }
         }
         default {
-            Write-Host '  Cancelled.'
+            Say 'Cancelled'
         }
     }
 } else {
     try { $rel = Resolve-Release } catch {
-        Write-Host "  $($_.Exception.Message)" -ForegroundColor Red
+        Say "$($_.Exception.Message)" 'Red'
         Read-Host "`n  Press Enter to exit"
         exit 1
     }
